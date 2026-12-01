@@ -1021,13 +1021,14 @@ fn parse_node(
 struct Resolver {
     parser: Parser,
     options: Options,
+    plain_scalar: Option[(string, bool) -> Option[Value]],
     visits: Ref[isize],
     aliases: Ref[isize],
     bytes: Ref[isize],
     active: HashMap[isize, bool],
 }
 
-fn resolve_node(resolver: Resolver, index: isize, depth: isize) -> Result[Value, Error] {
+fn resolve_node(resolver: Resolver, index: isize, depth: isize, mapping_key:bool) -> Result[Value, Error] {
     let node = resolver.parser.nodes[index];
     let limits = resolver.options.limits;
     if depth > limits.max_depth || resolver.visits.get() >= limits.max_nodes {
@@ -1051,7 +1052,7 @@ fn resolve_node(resolver: Resolver, index: isize, depth: isize) -> Result[Value,
                 )
             }
             resolver.aliases.set(resolver.aliases.get() + 1);
-            resolve_node(resolver, node.target, depth)?
+            resolve_node(resolver, node.target, depth,mapping_key)?
         },
         "sequence" => {
             if node.tag != "" && node.tag != "!" && node.tag != "!!seq" {
@@ -1064,7 +1065,7 @@ fn resolve_node(resolver: Resolver, index: isize, depth: isize) -> Result[Value,
             }
             let values = Vec::new();
             for child in node.children {
-                values.push(resolve_node(resolver, child, depth + 1)?);
+                values.push(resolve_node(resolver, child, depth + 1,false)?);
             }
             Value::Sequence(values)
         },
@@ -1084,7 +1085,7 @@ fn resolve_node(resolver: Resolver, index: isize, depth: isize) -> Result[Value,
                 let key_node = resolver.parser.nodes[node.children[i]];
                 if key_node.tag == "!!merge"
                     || (key_node.kind == "scalar" && !key_node.quoted && key_node.tag == ""
-                        && key_node.value == "<<") {
+                        && key_node.value == "<<" && resolver.plain_scalar.is_none()) {
                     return Result::Err(
                         at_node(
                             error(ErrorKind::Unsupported, "YAML merge keys are not supported"),
@@ -1092,7 +1093,7 @@ fn resolve_node(resolver: Resolver, index: isize, depth: isize) -> Result[Value,
                         ),
                     )
                 }
-                let key = resolve_node(resolver, node.children[i], depth + 1)?;
+                let key = resolve_node(resolver, node.children[i], depth + 1,true)?;
                 let identity = key_identity(key).map_err(|e| at_node(e, key_node))?;
                 let prior = seen.get(identity);
                 if prior.is_some() && resolver.options.duplicate_keys == DuplicateKeys::Reject {
@@ -1103,7 +1104,7 @@ fn resolve_node(resolver: Resolver, index: isize, depth: isize) -> Result[Value,
                         ),
                     )
                 }
-                let item = resolve_node(resolver, node.children[i + 1], depth + 1)?;
+                let item = resolve_node(resolver, node.children[i + 1], depth + 1,false)?;
                 if let Some(prior) = prior {
                     if resolver.options.duplicate_keys == DuplicateKeys::LastWins {
                         entries[prior] = (entries[prior].0, item);
@@ -1128,7 +1129,13 @@ fn resolve_node(resolver: Resolver, index: isize, depth: isize) -> Result[Value,
                     ),
                 )
             }
-            let value = core_scalar(node.value, node.tag, node.quoted).map_err(|e| at_node(e, node))?;
+            let custom = if node.tag == "" && !node.quoted {
+                match resolver.plain_scalar {Some(resolve)=>resolve(node.value, mapping_key),None=>None}
+            } else {None};
+            let value=match custom {
+                Some(value)=>value,
+                None=>core_scalar(node.value,node.tag,node.quoted).map_err(|e|at_node(e,node))?,
+            };
             let normalized = scalar_text(value).byte_len();
             let size = if normalized > node.value.byte_len() {
                 normalized
@@ -1184,6 +1191,17 @@ fn directive(parser: Parser, version: Ref[bool]) -> Result[(), Error] {
 }
 
 pub fn parse_documents_with_options(input: string, options: Options) -> Result[Vec[Value], Error] {
+    parse_with_resolver(input,options,None)
+}
+
+/// Resolve untagged plain scalars before applying the default core schema.
+/// The callback receives the original scalar and whether it is a mapping key.
+/// Returning None applies the core schema. A custom schema handles plain merge keys.
+pub fn parse_documents_with_schema(input:string,options:Options,resolve:(string,bool)->Option[Value])->Result[Vec[Value],Error] {
+    parse_with_resolver(input,options,Some(resolve))
+}
+
+fn parse_with_resolver(input:string,options:Options,plain_scalar:Option[(string,bool)->Option[Value]])->Result[Vec[Value],Error] {
     validate(options)?;
     if input.byte_len() > options.limits.max_input_bytes {
         return Result::Err(error(ErrorKind::Limit, "YAML input exceeds max_input_bytes"))
@@ -1244,6 +1262,7 @@ pub fn parse_documents_with_options(input: string, options: Options) -> Result[V
     let resolver = Resolver {
         parser,
         options,
+        plain_scalar,
         visits: Ref::new(0),
         aliases: Ref::new(0),
         bytes: Ref::new(0),
@@ -1287,7 +1306,7 @@ pub fn parse_documents_with_options(input: string, options: Options) -> Result[V
         } else {
             parse_node(document, -1, false, true, false, 1, false)?
         };
-        documents.push(resolve_node(Resolver { parser: document, ..resolver }, root, 1)?);
+        documents.push(resolve_node(Resolver { parser: document, ..resolver }, root, 1,false)?);
         skip(document);
         if marker(document, "...") {
             document.position.set(document.position.get() + 3);

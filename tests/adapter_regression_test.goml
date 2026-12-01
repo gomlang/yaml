@@ -281,3 +281,20 @@ fn emitted_strings_are_quoted_and_invalid_integer_values_keep_syntax_errors() ->
         );
     }
 }
+
+#[test]
+fn schema_can_preserve_scalar_spelling_and_plain_mapping_keys() -> () {
+    let input = "items: [01, 1, '01']\n<<: 12";
+    let docs = testing::expect_ok(
+        yaml::parse_documents_with_schema(input, yaml::Options::standard(), |s, key| {
+            if key || s == "01" { Some(yaml::Value::String(s)) } else { None }
+        }),
+        "parse with an application scalar schema",
+    );
+    testing::assert_eq(docs.len(), 1);
+    testing::assert(docs[0].field("<<") == Some(yaml::Value::Integer("12")));
+    testing::assert(docs[0].field("items") == Some(yaml::Value::Sequence(Vec::from_array([
+        yaml::Value::String("01"), yaml::Value::Integer("1"), yaml::Value::String("01"),
+    ]))));
+    testing::assert(yaml::parse(input).is_err());
+}
